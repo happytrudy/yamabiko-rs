@@ -4,6 +4,8 @@ server = "server.example:15300"
 socks-listen = "127.0.0.1:1080"
 transport = "udp"
 paths = 2
+# control = "unix:yamabiko.sock"
+# hop = "10m"
 
 [fec]
 enabled = true

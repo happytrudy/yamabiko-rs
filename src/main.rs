@@ -1,7 +1,14 @@
-mod config;
-mod netstack;
+#[cfg(all(target_os = "linux", target_env = "musl"))]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+mod config;
+mod control;
+#[cfg(target_os = "linux")]
+mod linux;
+mod netstack;
 mod proxy;
+mod session;
 mod udp;
 
 use config::Args;
@@ -26,12 +33,18 @@ fn run(args: Args) -> Result<(), String> {
         node,
         port,
         verbose,
+        exits,
+        control,
+        hop,
     } = args.load()?;
     if verbose {
         eprintln!(
             "transport={} paths={} fec={}",
             node.transport, node.paths, node.fec_enabled
         );
+        if let Some(every) = hop {
+            eprintln!("hop={}", humantime::format_duration(every));
+        }
     }
     if check {
         println!("配置检查通过");
@@ -44,10 +57,17 @@ fn run(args: Args) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    runtime.block_on(serve(config, port, verbose))
+    runtime.block_on(serve(config, port, verbose, hop, control, exits))
 }
 
-async fn serve(config: tsubasa_core::TunnelConfig, port: u16, verbose: bool) -> Result<(), String> {
+async fn serve(
+    config: tsubasa_core::TunnelConfig,
+    port: u16,
+    verbose: bool,
+    hop: Option<std::time::Duration>,
+    control: Option<control::Endpoint>,
+    exits: Vec<String>,
+) -> Result<(), String> {
     let rt = Handle::current();
     let engine = TsubasaEngine::new(rt.clone());
     let outbound = Arc::clone(&engine);
@@ -74,9 +94,20 @@ async fn serve(config: tsubasa_core::TunnelConfig, port: u16, verbose: bool) -> 
                 engine.streams_available()
             );
         }
-        proxy::listen(port, Arc::clone(&stack), Arc::clone(&engine), &dns)
-            .await
-            .map_err(|e| format!("本地代理 127.0.0.1:{port} 运行失败，{e}"))
+        let background = async {
+            tokio::join!(
+                control::serve(control, engine.clone(), exits),
+                session::rotate(&engine, hop, verbose),
+                session::report(&engine, verbose),
+            );
+            // Disabled or unavailable optional services must not stop the proxy.
+            std::future::pending().await
+        };
+        tokio::select! {
+            result = proxy::listen(port, stack.clone(), engine.clone(), &dns) =>
+                result.map_err(|e| format!("本地代理 127.0.0.1:{port} 运行失败，{e}")),
+            result = background => result,
+        }
     };
     let result = tokio::select! {
         result = service => result,
@@ -109,10 +140,4 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
-}
-
-// Upstream proxy tests serialize changes to the process-wide routing rules.
-#[cfg(test)]
-mod control {
-    pub static SHARED_RULES_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 }

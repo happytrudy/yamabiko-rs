@@ -1,6 +1,8 @@
 """Exercise the release binary against the upstream Go interoperability fixture."""
 import json
 import os
+from pathlib import Path
+import tempfile
 import socket
 import subprocess
 import sys
@@ -123,12 +125,92 @@ def udp_test(proxy, ip):
     print("UDP ASSOCIATE: tunneled DNS fixture, 16 datagrams, multiple destinations, source pinning, FRAG and cleanup OK")
 
 
+def api(address, path, expected=200, headers=""):
+    with socket.socket(socket.AF_UNIX if isinstance(address, str) else socket.AF_INET) as sock:
+        sock.settimeout(3)
+        sock.connect(address)
+        sock.sendall(f"GET {path} HTTP/1.1\r\nHost: localhost\r\n{headers}\r\n".encode())
+        with sock.makefile("rb") as response:
+            header, body = response.read().split(b"\r\n\r\n", 1)
+        assert int(header.split()[1]) == expected, header
+        assert b"yamabiko-test-secret" not in body
+        return body
+
+
+def session_test(ports):
+    def sources():
+        # Connected UDP sockets to this fixture only. A new handshake must use a fresh port.
+        with open("/proc/net/udp") as table:
+            remote = f"0100007F:{ports['udp_port']:04X}"
+            return {row.split()[1] for row in table if row.split()[2] == remote}
+
+    with tempfile.TemporaryDirectory() as folder:
+        config = Path(folder) / "test.toml"
+        address = str(Path(folder) / "yamabiko.sock")
+        with socket.socket() as reserve:
+            reserve.bind(("127.0.0.1", 0))
+            proxy = reserve.getsockname()
+        config.write_text(f'''password = "yamabiko-test-secret"
+exits = ["sample=127.0.0.1:{ports['udp_port']}"]
+socks-listen = "127.0.0.1:{proxy[1]}"
+control = "unix:yamabiko.sock"
+paths = 1
+hop = "2s"
+look = "quic"
+[fec]
+enabled = true
+''')
+        env = {k: v for k, v in os.environ.items() if k != 'TSUBASA_PASSWORD'}
+        with subprocess.Popen([sys.argv[1], "-config", str(config), "-v"], env=env) as client:
+            try:
+                for _ in range(200):
+                    if os.path.exists(address):
+                        break
+                    assert client.poll() is None
+                    time.sleep(0.05)
+                assert os.stat(address).st_mode & 0o777 == 0o600
+                assert api(address, "/healthz") == b"ok\n"
+                assert json.loads(api(address, "/status?brief=1")) == {"active": "sample", "exits": ["sample"]}
+                assert b"tsubasa_loss_ratio" in api(address, "/metrics")
+                api(address, "/status", 403, "Origin: https://example.org\r\n")
+                api(address, "/config", 404)
+                with socket.create_connection(proxy, timeout=8) as sock:
+                    authority = "[::ffff:" + ports["tcp_echo_addr"].replace(":", "]:")
+                    sock.sendall(f"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n".encode())
+                    with sock.makefile("rb") as f:
+                        assert f.readline().startswith(b"HTTP/1.1 200")
+                        while (line := f.readline()) != b"\r\n":
+                            assert line
+                    sock.sendall(b"before")
+                    assert receive(sock, 6) == b"before"
+                    initial = sources()
+                    assert initial
+                    for _ in range(90):
+                        time.sleep(0.1)
+                        if sources() - initial:
+                            break
+                    else:
+                        raise AssertionError("no session rotation")
+                    time.sleep(0.75)
+                    sock.sendall(b"after")
+                    assert receive(sock, 5) == b"after"
+                    assert json.loads(api(address, "/status"))["stats"]["bytes_down"] > 0
+            finally:
+                client.terminate()
+                client.wait(timeout=5)
+        assert client.returncode == 0 and not os.path.exists(address)
+        print("Unix control, metrics, session rotation and existing TCP stream OK")
+
+
 def run(ports, stream=True):
     with closing(socket.socket()) as reserve:
         reserve.bind(("127.0.0.1", 0))
         proxy = reserve.getsockname()
+    with socket.socket() as reserve:
+        reserve.bind(("127.0.0.1", 0))
+        status = reserve.getsockname()
     link = f"tsubasa://yamabiko-test-secret@127.0.0.1:{ports['udp_port' if stream else 'no_stream_port']}?transport=udp&obfs=quic"
-    config = f'nodes = ["{link}"]\nsocks-listen = "127.0.0.1:{proxy[1]}"\npaths=2\n[fec]\nenabled=true\n'
+    config = f'control = "127.0.0.1:{status[1]}"\nnodes = ["{link}"]\nsocks-listen = "127.0.0.1:{proxy[1]}"\npaths=2\n[fec]\nenabled=true\n'
     with subprocess.Popen([sys.argv[1], "-config", "-", "-v"], stdin=subprocess.PIPE,
                           env={k:v for k,v in os.environ.items() if k != 'TSUBASA_PASSWORD'}) as client:
         try:
@@ -144,6 +226,7 @@ def run(ports, stream=True):
                     time.sleep(0.05)
             else:
                 raise TimeoutError("client startup")
+            assert json.loads(api(status, "/v1/about"))["version"]
             if stream:
                 udp_test(proxy, ports["tcp_echo_addr"].split(":")[0])
                 for protocol in ("SOCKS5", "HTTP CONNECT"):
@@ -168,5 +251,7 @@ if __name__ == "__main__":
             ports = json.loads(server.stdout.readline())
             run(ports)
             run(ports, stream=False)
+            if sys.platform.startswith("linux"):
+                session_test(ports)
         finally:
             server.stdin.close()

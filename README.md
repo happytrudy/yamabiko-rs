@@ -41,7 +41,9 @@ curl --proxy http://127.0.0.1:1080 https://example.com/
 | --- | --- |
 | `-config FILE` | 指定 TOML 或单条链接文件 |
 | `-check` | 仅检查配置，不连接服务器或占用端口 |
-| `-v` | 显示传输、路径数、FEC 和原生流协商状态 |
+| `-v` | 显示传输、路径数、FEC、原生流协商状态及运行指标 |
+| `-control ADDRESS` | 覆盖本地只读 HTTP 控制地址，`-control=` 关闭 |
+| `-hop DURATION` | 覆盖会话轮换间隔，`-hop 0` 关闭 |
 | `-version` | 打印程序版本和协议版本 |
 | `-help` | 显示命令行用法 |
 
@@ -58,6 +60,25 @@ curl --proxy http://127.0.0.1:1080 https://example.com/
 * `paths` 默认为 1，Rust 核心最多支持 8 条 UDP 路径。`[fec]` 支持 `enabled`、`gen`、`min`、`target`、`harq`。FEC 默认关闭，示例中显式开启。
 * `server` 和 `exits` 使用 `transport`（默认 `udp`，也支持 `auto` 和 `tcp`）、`look`、`look-name` 和 `[obfs]`。`nodes` 从各自的分享链接读取这些参数。支持 `server-ports`、`keepalive`、`reorder`、`renew-flows`、`verbose` 和 `[apps]` 中的 `smart-dns`（备用网络栈的 IPv4 DNS）。
 * TCP 代理遵循上游全局模式，本地和私网目标可能直连。使用 `socks5h` 可将域名交给代理。服务端支持原生流时，公网域名随流请求发送。暂不提供 TUN、Mesh、FakeTCP、管理面板或自动切换节点。
+
+## 会话轮换和本地状态
+
+以下两项写在 TOML 顶层，放在 `[fec]` 等表之前。
+
+```toml
+control = "unix:yamabiko.sock"
+hop = "10m"
+```
+
+* `hop` 让有流量的会话定期重新握手。间隔会随机浮动约 30%，到期后优先等两秒空闲，持续传输时最多再等一个间隔。核心先建立新连接，同一服务端继续支持原生流时复用已有流。最短间隔为 1 秒，`"0"` 关闭。省略时，启用 `look` 的节点默认 15 分钟，其他节点默认关闭。分享链接中的跳端口范围单独处理。
+* `control` 默认关闭。Unix 套接字的相对路径以配置文件目录为准，标准输入使用当前工作目录。权限为 0600，正常退出时清理。已有文件不会被覆盖，绑定失败时打印 `WARN` 并继续代理。也可指定 `"127.0.0.1:9301"`，允许本机其他用户读取状态。Windows 请使用回环 TCP 地址。
+* 支持只读 GET 接口 `/`、`/status`、`/status?brief=1`、`/metrics`、`/healthz` 和 `/v1/about`。暂不支持面板写入配置或切换节点。
+
+```bash
+curl --unix-socket ./yamabiko.sock http://localhost/status
+```
+
+测速时用 `-v` 查看每秒隧道吞吐、RTT、丢包以及累计恢复和超时计数。Linux 有可用的 procfs 时，`busy_thread` 表示进程最忙线程的单核占用率，`system_udp_rcvbuf_errors` 是当前网络命名空间内所有应用的 UDP 接收缓冲区丢包增量。可分别用 `-hop 0` 或 `-fec=false` 做单变量对照。Linux musl 构建使用 mimalloc。
 
 ## SOCKS5 UDP
 
@@ -81,7 +102,7 @@ cargo build --release --locked --target x86_64-unknown-linux-musl
 
 ARM64 Linux 原生构建时将目标改为 `aarch64-unknown-linux-musl`。Windows 可在安装 Visual Studio C++ Build Tools、CMake 和 Rust 后运行 `cargo build --release --locked`。格式化本仓库代码用 `rustfmt --edition 2021 --config skip_children=true src/*.rs`，避免格式化引用的上游模块。
 
-可选互通测试需要 Go 和 Python 3。测试在本机启动上游互通服务器，使用其网络接口上的临时 TCP 和 UDP 端口，验证两种 TCP 代理各 256 KiB 的双向传输和半关闭，以及 UDP 隧道的模拟 DNS 问答、连续数据报、多目标转发、来源限制、回收和无原生流时的错误响应。请在隔离的测试环境中运行。
+可选互通测试需要 Go 和 Python 3。测试在本机启动上游互通服务器，使用其网络接口上的临时 TCP 和 UDP 端口，验证两种 TCP 代理各 256 KiB 的双向传输和半关闭，以及 UDP 隧道的模拟 DNS 问答、连续数据报、多目标转发、来源限制、回收和无原生流时的错误响应。Linux 还验证控制接口、套接字权限和会话轮换前后同一连接的收发。请在隔离的测试环境中运行。
 
 ```bash
 (cd yamabiko-slugger/third_party/tsubasa && go build -mod=readonly -o ../../../target/interopserver ./tools/interopserver)

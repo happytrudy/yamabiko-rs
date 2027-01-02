@@ -1,9 +1,11 @@
+use crate::control::Endpoint;
 use clap::Parser;
 use serde::Deserialize;
 use std::ffi::OsString;
 use std::io::{self, Read};
 use std::net::{Ipv4Addr, SocketAddrV4};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tsubasa_core::{NodeConfig, ServerEndpoint};
 
 pub const VERSION: &str = match option_env!("YAMABIKO_VERSION") {
@@ -27,6 +29,12 @@ pub struct Args {
     /// Mixed SOCKS5/HTTP listener (default 127.0.0.1:1080)
     #[arg(long, visible_alias = "listen", value_name = "127.0.0.1:PORT")]
     socks_listen: Option<SocketAddrV4>,
+    /// Local status endpoint (unix:PATH or 127.0.0.1:PORT), empty disables it
+    #[arg(long)]
+    control: Option<String>,
+    /// Session rotation interval (e.g. 10m, 0 disables it)
+    #[arg(long)]
+    hop: Option<String>,
     /// Number of UDP paths (1..8)
     #[arg(long)]
     paths: Option<usize>,
@@ -38,7 +46,7 @@ pub struct Args {
     /// Check settings without opening any network connections
     #[arg(long)]
     pub check: bool,
-    /// Show selected settings and negotiated transport
+    /// Show settings, tunnel throughput, loss, RTT and Linux CPU/UDP counters
     #[arg(short, long)]
     verbose: bool,
 }
@@ -59,7 +67,15 @@ fn normalize(args: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
             let name = s.trim_start_matches('-');
             value = matches!(
                 name,
-                "config" | "c" | "server" | "listen" | "socks-listen" | "paths" | "transport"
+                "config"
+                    | "c"
+                    | "server"
+                    | "listen"
+                    | "socks-listen"
+                    | "paths"
+                    | "transport"
+                    | "control"
+                    | "hop"
             );
             if s.starts_with('-') && !s.starts_with("--") && name.len() > 1 {
                 format!("-{s}").into()
@@ -74,6 +90,8 @@ fn normalize(args: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 struct FileConfig {
     mode: Option<String>,
+    control: Option<String>,
+    hop: Option<String>,
     nodes: Vec<String>,
     exits: Vec<String>,
     active: Option<String>,
@@ -120,6 +138,9 @@ struct Obfs {
 
 pub struct Settings {
     pub node: NodeConfig,
+    pub exits: Vec<String>,
+    pub control: Option<Endpoint>,
+    pub hop: Option<Duration>,
     pub port: u16,
     pub verbose: bool,
 }
@@ -129,7 +150,7 @@ impl Args {
         Self::parse_from(normalize(std::env::args_os()))
     }
 
-    pub fn load(self) -> Result<Settings, String> {
+    pub fn load(mut self) -> Result<Settings, String> {
         let cfg = if self.server.is_some() {
             FileConfig::default()
         } else {
@@ -144,6 +165,7 @@ impl Args {
             if path.as_os_str() == "-" {
                 read_config(io::stdin().lock())?
             } else {
+                self.config = Some(path.clone());
                 read_config(
                     std::fs::File::open(&path)
                         .map_err(|e| format!("无法打开配置文件 {}，{e}", path.display()))?,
@@ -171,7 +193,21 @@ impl Args {
         if *listen.ip() != Ipv4Addr::LOCALHOST || listen.port() == 0 {
             return Err("socks-listen 仅支持 127.0.0.1 和非零端口".into());
         }
-        let mut node = cfg.select(self.server.as_deref())?;
+        let (mut node, exits) = cfg.select(self.server.as_deref())?;
+        let base = self
+            .config
+            .as_deref()
+            .and_then(Path::parent)
+            .unwrap_or(Path::new("."));
+        let control = Endpoint::parse(self.control.or(cfg.control).as_deref().unwrap_or(""), base)?;
+        if matches!(control, Some(Endpoint::Tcp(addr)) if addr == std::net::SocketAddr::V4(listen))
+        {
+            return Err("control 与 socks-listen 不能使用相同端口".into());
+        }
+        let hop = hop_interval(
+            self.hop.or(cfg.hop).as_deref().unwrap_or(""),
+            !node.look.is_empty(),
+        )?;
         if node.password.is_empty() {
             node.password = password
                 .or(cfg.password)
@@ -228,10 +264,28 @@ impl Args {
         }
         Ok(Settings {
             node,
+            exits,
+            control,
+            hop,
             port: listen.port(),
             verbose: self.verbose || cfg.verbose,
         })
     }
+}
+
+fn hop_interval(value: &str, look: bool) -> Result<Option<Duration>, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(look.then_some(Duration::from_secs(15 * 60)));
+    }
+    let interval = humantime::parse_duration(value).map_err(|_| "hop 需要时长（例如 10m）或 0")?;
+    if interval.is_zero() {
+        return Ok(None);
+    }
+    if interval < Duration::from_secs(1) || interval.as_nanos() > i64::MAX as u128 {
+        return Err("hop 超出范围，请使用至少 1s 的时长或 0".into());
+    }
+    Ok(Some(interval))
 }
 
 fn read_config(input: impl Read) -> Result<FileConfig, String> {
@@ -264,7 +318,7 @@ fn read_config(input: impl Read) -> Result<FileConfig, String> {
 }
 
 impl FileConfig {
-    fn select(&self, server: Option<&str>) -> Result<NodeConfig, String> {
+    fn select(&self, server: Option<&str>) -> Result<(NodeConfig, Vec<String>), String> {
         let server = server.or(self.server.as_deref());
         if usize::from(server.is_some())
             + usize::from(!self.nodes.is_empty())
@@ -299,9 +353,11 @@ impl FileConfig {
         if let Some(addr) = server {
             candidates.push(self.direct("default", addr)?);
         }
+        let exits = candidates.iter().map(|node| node.name.clone()).collect();
         candidates
             .into_iter()
             .find(|n| self.active.as_ref().is_none_or(|name| name == &n.name))
+            .map(|node| (node, exits))
             .ok_or_else(|| "找不到 active 指定的节点".into())
     }
 
@@ -365,6 +421,34 @@ enabled = true"#;
         assert_eq!(cfg.node.ports, "443,8443");
         assert_eq!(cfg.node.dns, ["9.9.9.9"]);
         assert!(cfg.node.fec_enabled && cfg.node.obfs_enabled);
+    }
+    #[test]
+    fn session_and_control_options() {
+        let settings = parse(&[
+            "client",
+            "-config",
+            "dir/client.toml",
+            "-hop=10m",
+            "-control",
+            "unix:client.sock",
+        ])
+        .resolve(
+            read_config(&b"server='localhost:15300'\npassword='test'\nhop='0'\ncontrol=''"[..])
+                .unwrap(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(settings.hop, Some(Duration::from_secs(600)));
+        assert_eq!(
+            settings.control,
+            Some(Endpoint::Unix(PathBuf::from("dir").join("client.sock")))
+        );
+        assert_eq!(hop_interval("", false).unwrap(), None);
+        assert_eq!(
+            hop_interval("", true).unwrap(),
+            Some(Duration::from_secs(900))
+        );
+        assert_eq!(hop_interval("0", true).unwrap(), None);
     }
     #[test]
     fn direct_cli() {
