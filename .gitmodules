@@ -1,0 +1,3 @@
+[submodule "yamabiko-slugger"]
+	path = yamabiko-slugger
+	url = https://github.com/theslugger/yamabiko-slugger.git
