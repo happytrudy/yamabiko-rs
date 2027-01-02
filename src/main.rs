@@ -1,14 +1,11 @@
 mod config;
 mod netstack;
 
-// Compile only the upstream proxy, without the Windows service or GUI.
-#[allow(dead_code, clippy::all)]
-#[path = "../yamabiko-slugger/windows/crates/yamabiko-daemon/src/proxy.rs"]
 mod proxy;
+mod udp;
 
 use config::Args;
 use netstack::UserspaceNetStack;
-use proxy::LocalProxyServer;
 use std::io;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -53,7 +50,6 @@ fn run(args: Args) -> Result<(), String> {
 async fn serve(config: tsubasa_core::TunnelConfig, port: u16, verbose: bool) -> Result<(), String> {
     let rt = Handle::current();
     let engine = TsubasaEngine::new(rt.clone());
-    let proxy = LocalProxyServer::new();
     let outbound = Arc::clone(&engine);
     let stack = UserspaceNetStack::start(
         &config.tun_addr,
@@ -62,7 +58,6 @@ async fn serve(config: tsubasa_core::TunnelConfig, port: u16, verbose: bool) -> 
         Arc::new(move |packets| outbound.push_packets(packets)),
     );
     let inbound = Arc::clone(&stack);
-    let rule = config.is_rule_mode();
     let dns = config.dns.clone();
     let service = async {
         engine
@@ -79,30 +74,14 @@ async fn serve(config: tsubasa_core::TunnelConfig, port: u16, verbose: bool) -> 
                 engine.streams_available()
             );
         }
-        let bound = proxy
-            .start(
-                port,
-                port,
-                Arc::clone(&stack),
-                Arc::clone(&engine),
-                &dns,
-                rule,
-                &rt,
-            )
-            .await?;
-        if bound.socks_port != port || bound.http_port != port {
-            return Err(format!(
-                "无法监听 127.0.0.1:{port}，请用 --port 指定其他端口"
-            ));
-        }
-        eprintln!("SOCKS5 / HTTP proxy listening on 127.0.0.1:{port}");
-        std::future::pending::<Result<(), String>>().await
+        proxy::listen(port, Arc::clone(&stack), Arc::clone(&engine), &dns)
+            .await
+            .map_err(|e| format!("本地代理 127.0.0.1:{port} 运行失败，{e}"))
     };
     let result = tokio::select! {
         result = service => result,
         signal = shutdown() => signal.map_err(|e| e.to_string()),
     };
-    proxy.stop().await;
     engine.stop();
     stack.stop();
     result

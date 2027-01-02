@@ -1,6 +1,6 @@
 # yamabiko-rs
 
-面向 Linux 和 Windows 的非官方 Yamabiko 命令行代理。默认在 `127.0.0.1:1080` 同时提供 SOCKS5 TCP CONNECT、HTTP 代理和 HTTPS CONNECT，无需管理员权限。程序只为显式使用代理的应用转发流量，不改变系统路由、DNS 或代理设置。
+面向 Linux 和 Windows 的非官方 Yamabiko 命令行代理。默认在 `127.0.0.1:1080` 同时提供 SOCKS5 TCP CONNECT、UDP ASSOCIATE、HTTP 代理和 HTTPS CONNECT，无需管理员权限。程序只为显式使用代理的应用转发流量，不改变系统路由、DNS 或代理设置。
 
 ## 快速启动
 
@@ -57,7 +57,16 @@ curl --proxy http://127.0.0.1:1080 https://example.com/
 * `mode = "proxy"`。只允许本机回环地址 `127.0.0.1`，服务无认证。端口不可用会报错退出。请在可信的本机用户环境中使用。
 * `paths` 默认为 1，Rust 核心最多支持 8 条 UDP 路径。`[fec]` 支持 `enabled`、`gen`、`min`、`target`、`harq`。FEC 默认关闭，示例中显式开启。
 * `server` 和 `exits` 使用 `transport`（默认 `udp`，也支持 `auto` 和 `tcp`）、`look`、`look-name` 和 `[obfs]`。`nodes` 从各自的分享链接读取这些参数。支持 `server-ports`、`keepalive`、`reorder`、`renew-flows`、`verbose` 和 `[apps]` 中的 `smart-dns`（备用网络栈的 IPv4 DNS）。
-* 代理遵循上游全局模式，本地和私网目标可能直连。使用 `socks5h` 可将域名交给代理。服务端支持原生流时，公网域名随流请求发送。暂不提供 SOCKS5 UDP ASSOCIATE、TUN、Mesh、FakeTCP、管理面板或自动切换节点。
+* TCP 代理遵循上游全局模式，本地和私网目标可能直连。使用 `socks5h` 可将域名交给代理。服务端支持原生流时，公网域名随流请求发送。暂不提供 TUN、Mesh、FakeTCP、管理面板或自动切换节点。
+
+## SOCKS5 UDP
+
+在支持 SOCKS5 UDP ASSOCIATE 的应用中选择 SOCKS5，地址填 `127.0.0.1:1080`。客户端通过该端口建立 TCP 控制连接，从握手响应读取本机临时 UDP 端口，并在转发期间保持控制连接。无需另开固定 UDP 监听端口。上面的 curl 命令只测试 TCP。
+
+* 需要上游服务端支持原生流和数据报。使用 `transport = "udp"` 或协商到 UDP 的 `auto`。可用 `-v` 确认 `native streams=true`。未协商出原生流时，UDP ASSOCIATE 返回 `0x07`。Rust 核心没有单独暴露对端的数据报能力，较旧的服务端可能允许关联但无法回包。
+* 每个关联可同时访问多个 IPv4、IPv6 或域名目标。回环地址和 `localhost` 直接在本机转发，其余 UDP 目标（含私网）走隧道，域名由服务端解析。DNS 应用需要主动使用 SOCKS5 UDP，系统 DNS 保持原样。
+* 仅接收来自控制连接对端 IP 和指定源端口的数据。源端口为 0 时，首个有效数据包确定端口。丢弃非零 `FRAG` 的分片。单包大小受协商的传输能力限制。
+* 最多 128 个关联，每个最多 64 个目标，进程总计最多 1024 个目标。双向空闲 120 秒的目标在下一次清理时释放，每 5 秒检查一次。关闭 TCP 控制连接会释放关联内的所有目标和临时端口。
 
 ## 构建和验证
 
@@ -72,7 +81,7 @@ cargo build --release --locked --target x86_64-unknown-linux-musl
 
 ARM64 Linux 原生构建时将目标改为 `aarch64-unknown-linux-musl`。Windows 可在安装 Visual Studio C++ Build Tools、CMake 和 Rust 后运行 `cargo build --release --locked`。格式化本仓库代码用 `rustfmt --edition 2021 --config skip_children=true src/*.rs`，避免格式化引用的上游模块。
 
-可选互通测试需要 Go 和 Python 3。测试在本机启动上游互通服务器，使用其网络接口上的临时 TCP 回显端口，验证两种代理各 256 KiB 的双向传输和半关闭。请在隔离的测试环境中运行。
+可选互通测试需要 Go 和 Python 3。测试在本机启动上游互通服务器，使用其网络接口上的临时 TCP 和 UDP 端口，验证两种 TCP 代理各 256 KiB 的双向传输和半关闭，以及 UDP 隧道的模拟 DNS 问答、连续数据报、多目标转发、来源限制、回收和无原生流时的错误响应。请在隔离的测试环境中运行。
 
 ```bash
 (cd yamabiko-slugger/third_party/tsubasa && go build -mod=readonly -o ../../../target/interopserver ./tools/interopserver)
@@ -83,7 +92,7 @@ python3 interop.py target/x86_64-unknown-linux-musl/release/yamabiko-rs
 
 `yamabiko-slugger` 是固定提交的 Git 子模块。Cargo 依赖其 `windows/crates/tsubasa-core`，并通过 Rust 模块路径复用 `yamabiko-daemon` 的代理和用户态网络栈。上游分支变化不会自动更新当前构建。初次拉取遗漏子模块时执行 `git submodule update --init`。
 
-上游通过 Tokio 监听同一端口。直连使用 `copy_bidirectional`，隧道通过 `open_stream` 获取 `TsubasaStream`，使用其异步读写和 `close_write` 双向转发。首次需要备用 TCP 或 DNS 时才创建 smoltcp 网络栈，避免纯原生流连接承担额外的 5 ms 定时轮询。
+`src/proxy.rs` 使用 Tokio 监听混合端口，复用上游 HTTP 解析、TCP 路由和双向转发。`src/udp.rs` 为每个远端目标复用一个 `udp:host:port` 流，通过 `send_datagram` 和 `read_datagram` 保留数据报边界。TCP 直连使用 `copy_bidirectional`，隧道通过 `open_stream` 获取 `TsubasaStream`，使用其异步读写和 `close_write` 双向转发。首次需要备用 TCP 或 DNS 时才创建 smoltcp 网络栈，避免纯原生流连接承担额外的 5 ms 定时轮询。
 
 升级时在子模块中检出选定的提交，检查上游 API、许可和依赖变化，重新生成所需的锁文件变更并测试。将子模块指针与 `Cargo.lock` 一起提交。
 
