@@ -4,7 +4,15 @@
 
 ## 快速启动
 
-从 [Releases](https://github.com/happytrudy/yamabiko-rs/releases) 下载对应架构的 Linux musl 文件和 `SHA256SUMS`。下例使用 x86_64，ARM64 对应 `aarch64`。在 Bash 中运行以下命令，先将示例配置中的 `server.example:15300` 改成自己的服务器地址。
+Windows x64 请从 [Releases](https://github.com/happytrudy/yamabiko-rs/releases) 下载 `yamabiko-rs-x86_64-pc-windows-msvc.exe`、`SHA256SUMS` 和示例配置文件。在 PowerShell 中核对 SHA256 值，将示例配置另存为 `yamabiko.toml`，填写节点地址和密码后运行以下命令。
+
+```powershell
+Get-FileHash .\yamabiko-rs-x86_64-pc-windows-msvc.exe -Algorithm SHA256
+.\yamabiko-rs-x86_64-pc-windows-msvc.exe -config .\yamabiko.toml -check
+.\yamabiko-rs-x86_64-pc-windows-msvc.exe -config .\yamabiko.toml -v
+```
+
+Linux 用户从 [Releases](https://github.com/happytrudy/yamabiko-rs/releases) 下载对应架构的 Linux musl 文件和 `SHA256SUMS`。下例使用 x86_64，ARM64 对应 `aarch64`。在 Bash 中运行以下命令，先将示例配置中的 `server.example:15300` 改成自己的服务器地址。
 
 ```bash
 sha256sum --ignore-missing -c SHA256SUMS
@@ -71,7 +79,7 @@ hop = "10m"
 ```
 
 * `hop` 让有流量的会话定期重新握手。间隔会随机浮动约 30%，到期后优先等两秒空闲，持续传输时最多再等一个间隔。核心先建立新连接，同一服务端继续支持原生流时复用已有流。最短间隔为 1 秒，`"0"` 关闭。省略时，启用 `look` 的节点默认 15 分钟，其他节点默认关闭。分享链接中的跳端口范围单独处理。
-* `control` 默认关闭。Unix 套接字的相对路径以配置文件目录为准，标准输入使用当前工作目录。权限为 0600，正常退出时清理。已有文件不会被覆盖，绑定失败时打印 `WARN` 并继续代理。也可指定 `"127.0.0.1:9301"`，允许本机其他用户读取状态。Windows 请使用回环 TCP 地址。
+* `control` 默认关闭。Unix 套接字的相对路径以配置文件目录为准，标准输入使用当前工作目录。权限为 0600，正常退出时清理。启动时如果遇到当前用户的残留套接字，程序会探测两次。仅在两次连接都被拒绝且设备号和 inode 未变时清理并重新绑定。正在使用的套接字、普通文件和符号链接会保留。无法确认或绑定失败时打印 `WARN` 并继续代理。也可指定 `"127.0.0.1:9301"`，允许本机其他用户读取状态。Windows 请使用回环 TCP 地址。
 * 支持只读 GET 接口 `/`、`/status`、`/status?brief=1`、`/metrics`、`/healthz` 和 `/v1/about`。暂不支持面板写入配置或切换节点。
 
 ```bash
@@ -119,7 +127,7 @@ python3 interop.py target/x86_64-unknown-linux-musl/release/yamabiko-rs
 
 ## 手动发布
 
-仓库所有者在 [Actions → Linux musl Release](https://github.com/happytrudy/yamabiko-rs/actions/workflows/release.yml) 选择 `main`，点击 **Run workflow** 并填写新版本号，例如 `v1.2.3` 或 `1.2.3`。输入会同时用于 Git 标签、Release 标题和二进制的 `-version`。工作流分别在 x86_64 和 ARM64 原生运行器上测试、构建和检查静态链接，再发布两个裸二进制、SHA256SUMS、配置示例和许可文件。已存在的标签不会被覆盖。
+仓库所有者在 [Actions → Linux musl and Windows Release](https://github.com/happytrudy/yamabiko-rs/actions/workflows/release.yml) 选择 `main`，点击 **Run workflow** 并填写新版本号，例如 `v1.2.3` 或 `1.2.3`。输入会同时用于 Git 标签、Release 标题和二进制的 `-version`。工作流在 Linux x86_64、Linux ARM64 和 Windows x64 原生运行器上测试并构建，检查 Linux musl 静态链接。三个任务全部成功后，发布两个 Linux 二进制文件、Windows x64 MSVC 可执行文件、覆盖三个文件的 `SHA256SUMS`、配置示例和许可文件。已存在的标签不会被覆盖。
 
 ## 许可
 

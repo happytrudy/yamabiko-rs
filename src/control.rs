@@ -2,6 +2,8 @@ use crate::config::VERSION;
 use serde_json::json;
 use std::io;
 use std::net::SocketAddr;
+#[cfg(unix)]
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -43,22 +45,84 @@ struct SocketFile {
 }
 
 #[cfg(unix)]
+fn same_socket(path: &Path, dev: u64, ino: u64) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|m| m.file_type().is_socket() && m.dev() == dev && m.ino() == ino)
+}
+
+#[cfg(unix)]
 impl Drop for SocketFile {
     fn drop(&mut self) {
-        use std::os::unix::fs::{FileTypeExt, MetadataExt};
-        if std::fs::symlink_metadata(&self.path)
-            .is_ok_and(|m| m.file_type().is_socket() && m.dev() == self.dev && m.ino() == self.ino)
-        {
+        if same_socket(&self.path, self.dev, self.ino) {
             let _ = std::fs::remove_file(&self.path);
         }
     }
 }
 
 #[cfg(unix)]
-fn bind_unix(path: PathBuf) -> io::Result<(tokio::net::UnixListener, SocketFile)> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    // Never unlink an existing file or another process's control socket.
-    let listener = tokio::net::UnixListener::bind(&path)?;
+async fn recover_socket(path: &Path) -> io::Result<tokio::net::UnixListener> {
+    use tokio::net::{UnixListener, UnixStream};
+    // Serialize competing recoveries without leaving a lock file. Fail closed if
+    // the filesystem does not support locking or another recovery is running.
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let lock = std::fs::File::open(dir)?;
+    lock.try_lock()?;
+    let original = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return UnixListener::bind(path),
+        Err(e) => return Err(e),
+    };
+    // SAFETY: geteuid has no arguments or preconditions.
+    if !original.file_type().is_socket() || original.uid() != unsafe { libc::geteuid() } {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            "保留已有文件、符号链接或其他用户的套接字",
+        ));
+    }
+    // A newly bound socket may not yet be listening. Only two explicit refusals
+    // qualify for removal. A timeout or any other error is inconclusive.
+    for attempt in 0..2 {
+        if attempt != 0 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        match tokio::time::timeout(Duration::from_millis(500), UnixStream::connect(path)).await {
+            Ok(Err(e)) if e.kind() == io::ErrorKind::ConnectionRefused => (),
+            Ok(Err(e)) => return Err(e),
+            Ok(Ok(_)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    "控制套接字正在使用",
+                ))
+            }
+            Err(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "控制套接字探测超时",
+                ))
+            }
+        }
+    }
+    if !same_socket(path, original.dev(), original.ino()) {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            "探测期间控制套接字已改变",
+        ));
+    }
+    std::fs::remove_file(path)?;
+    let listener = UnixListener::bind(path)?;
+    eprintln!("control 已清理失效套接字 {}", path.display());
+    Ok(listener)
+}
+
+#[cfg(unix)]
+async fn bind_unix(path: PathBuf) -> io::Result<(tokio::net::UnixListener, SocketFile)> {
+    let listener = match tokio::net::UnixListener::bind(&path) {
+        Err(e) if e.kind() == io::ErrorKind::AddrInUse => recover_socket(&path).await?,
+        result => result?,
+    };
     let meta = std::fs::symlink_metadata(&path)?;
     let file = SocketFile {
         path,
@@ -95,7 +159,7 @@ async fn listen(
         }
         #[cfg(unix)]
         Endpoint::Unix(path) => {
-            let (listener, file) = bind_unix(path)?;
+            let (listener, file) = bind_unix(path).await?;
             eprintln!("control unix:{}", file.path.display());
             loop {
                 let (socket, _) = listener.accept().await?;
@@ -252,3 +316,77 @@ fn metrics(t: &TelemetrySnapshot) -> String {
 // Upstream proxy tests serialize changes to the process-wide routing rules.
 #[cfg(test)]
 pub static SHARED_RULES_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::{symlink, DirBuilderExt};
+    use std::os::unix::net::{UnixDatagram, UnixListener};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("yamabiko-{:x}", rand::random::<u64>()));
+            fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn reclaim_stale_socket_and_leave_active_listener_alone() {
+        let dir = TempDir::new();
+        let path = dir.0.join("control.sock");
+        drop(UnixListener::bind(&path).unwrap());
+        let (listener, guard) = bind_unix(path.clone()).await.unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+        assert!(bind_unix(path.clone()).await.is_err());
+        assert!(same_socket(&path, guard.dev, guard.ino));
+        tokio::net::UnixStream::connect(&path).await.unwrap();
+        drop((listener, guard));
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn preserve_regular_file_symlink_and_datagram_socket() {
+        let dir = TempDir::new();
+        let path = dir.0.join("control.sock");
+        fs::write(&path, "keep").unwrap();
+        assert!(bind_unix(path.clone()).await.is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"keep");
+        let socket = dir.0.join("other.sock");
+        drop(UnixListener::bind(&socket).unwrap());
+        let link = dir.0.join("link");
+        symlink(&socket, &link).unwrap();
+        assert!(bind_unix(link.clone()).await.is_err());
+        assert_eq!(fs::read_link(link).unwrap(), socket);
+        let datagram = dir.0.join("dgram");
+        let _live = UnixDatagram::bind(&datagram).unwrap();
+        assert!(bind_unix(datagram.clone()).await.is_err());
+        assert!(datagram.exists());
+    }
+
+    #[tokio::test]
+    async fn preserve_replacement_during_probe_and_shutdown() {
+        let dir = TempDir::new();
+        let path = dir.0.join("control.sock");
+        drop(UnixListener::bind(&path).unwrap());
+        let (result, ()) = tokio::join!(biased; bind_unix(path.clone()), async {
+            fs::rename(&path, dir.0.join("old")).unwrap();
+            drop(UnixListener::bind(&path).unwrap());
+        });
+        assert!(result.is_err());
+        let (listener, guard) = bind_unix(path.clone()).await.unwrap();
+        fs::remove_file(&path).unwrap();
+        let _replacement = UnixListener::bind(&path).unwrap();
+        drop((listener, guard));
+        assert!(path.exists());
+    }
+}
